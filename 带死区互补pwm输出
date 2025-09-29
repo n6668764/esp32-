@@ -1,0 +1,782 @@
+#include <Arduino.h>
+#include "driver/mcpwm.h"
+#include "driver/adc.h"
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ============== WiFi配置区 ==============
+const char* ssid = "hr";              
+const char* password = "12345678";    
+WebServer server(80);                  
+
+// ============== PWM配置区 ==============
+#define GPIO_PWM0A_OUT 12
+#define GPIO_PWM0B_OUT 13
+
+// MCPWM配置变量
+mcpwm_unit_t unit = MCPWM_UNIT_0;
+mcpwm_timer_t timer = MCPWM_TIMER_0;
+mcpwm_deadtime_type_t deadtime_type = MCPWM_ACTIVE_HIGH_COMPLIMENT_MODE;
+
+// PWM参数
+uint32_t PWM_FREQ = 20000;            
+float DUTY_CYCLE_PERCENT = 70.0;      
+uint8_t DEADTIME_TICKS = 10;          
+bool PWM_ENABLED = true;               
+bool USE_RAW_TICKS = true;             
+
+// 优化标志
+bool mcpwm_initialized = false;
+uint32_t last_freq = 0;
+float last_duty = 0;
+uint8_t last_deadtime = 0;
+
+// ============== ADC配置区 ==============
+#define ADC_CHANNEL_0 32  // ADC1_CH4 - GPIO32
+#define ADC_CHANNEL_1 33  // ADC1_CH5 - GPIO33
+#define ADC_CHANNEL_2 34  // ADC1_CH6 - GPIO34 - 高精度电压反馈
+#define ADC_CHANNEL_3 35  // ADC1_CH7 - GPIO35  
+
+// ADC数据存储
+struct ADCData {
+  uint16_t raw_value;
+  float voltage;
+  float percentage;
+  float actual_high_voltage;  // 新增：实际高压值（仅用于CH2）
+  bool is_high_voltage;       // 新增：是否为高压通道标识
+};
+
+ADCData adc_channels[4];
+unsigned long last_adc_update = 0;
+const unsigned long ADC_UPDATE_INTERVAL = 50; // 50ms更新一次，20Hz采样率
+
+// ADC校准参数
+const float ADC_VREF = 3.3;  // 参考电压
+const float ADC_MAX = 4095.0; // 12位ADC最大值
+
+// ============== 分段校准配置 ==============
+// 基于您的实测数据建立校准查找表
+struct CalibrationPoint {
+  float measured_voltage;    // 万用表测量值
+  float expected_divided;    // 期望的分压后电压
+  float actual_high_voltage; // 实际高压值
+};
+
+// 校准数据点（基于您的万用表测试数据）
+CalibrationPoint calibration_table[] = {
+  {0.94, 0.94, 72.0},
+  {1.33, 1.33, 102.0},
+  {1.70, 1.70, 130.0},
+  {2.09, 2.09, 160.0},
+  {2.35, 2.35, 180.0},
+  {2.48, 2.48, 190.0},
+  {2.62, 2.62, 200.4},
+  {2.75, 2.75, 210.5},
+  {2.89, 2.89, 220.4},
+  {2.95, 2.95, 225.0},
+  {3.02, 3.02, 230.3},
+  {3.08, 3.08, 235.3},
+  {3.15, 3.15, 240.4},
+  {3.21, 3.21, 245.0},
+  {3.28, 3.28, 250.0},
+  {3.30, 3.30, 252.0}
+};
+
+const int CALIBRATION_POINTS = sizeof(calibration_table) / sizeof(CalibrationPoint);
+
+// 系统偏差补偿
+const float ESP32_VOLTAGE_OFFSET = 0.15;      // ESP32 ADC系统偏差补偿
+const float ADC_VREF_ACTUAL = 3.45;           // 考虑偏差后的实际参考电压
+const int STABILIZATION_DELAY_MS = 20;        // 单次采样稳定延时
+
+// 温度补偿参数（可选）
+const float TEMP_COEFFICIENT = 0.0001;        // 100ppm/°C
+const float REFERENCE_TEMP = 25.0;            // 参考温度
+
+// ============== 函数声明 ==============
+void setupWiFi();
+void setupWebServer();
+void setupADC();
+void updateADC();
+float readHighPrecisionVoltage(adc1_channel_t channel);
+float calculateActualHighVoltage(float measured_voltage);
+float interpolateCalibration(float measured_voltage);
+void initializePWM();
+void updatePWMFrequency(uint32_t freq);
+void updatePWMDuty(float duty);
+void updatePWMDeadtime(uint8_t deadtime);
+void updatePWM();
+void handleRoot();
+void handleSetPWM();
+void handleGetStatus();
+void handleGetADC();
+void printCalibrationTable();
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n----- ESP32 MCPWM + 分段校准电压反馈系统 -----");
+  
+  setupWiFi();
+  setupADC();        // 初始化ADC
+  setupWebServer();
+  initializePWM();
+  
+  Serial.println("系统初始化完成！");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("访问 http://%s 进行控制\n", WiFi.localIP().toString().c_str());
+  }
+  
+  // 打印校准表
+  printCalibrationTable();
+}
+
+void loop() {
+  server.handleClient();
+  
+  // 更新ADC数据
+  updateADC();
+  
+  // 状态显示（包含34号引脚的高压反馈）
+  static unsigned long lastStatus = 0;
+  if (millis() - lastStatus > 5000) {
+    Serial.printf("PWM: %.1fkHz/%.1f%% | ADC: CH0=%.2fV CH1=%.2fV CH2=%.2fV(%.0fV) CH3=%.2fV\n",
+                  PWM_FREQ/1000.0, DUTY_CYCLE_PERCENT,
+                  adc_channels[0].voltage, adc_channels[1].voltage,
+                  adc_channels[2].voltage, adc_channels[2].actual_high_voltage,
+                  adc_channels[3].voltage);
+    lastStatus = millis();
+  }
+}
+
+// ============== WiFi设置 ==============
+void setupWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(1000);
+  
+  Serial.printf("\n尝试连接到WiFi: %s\n", ssid);
+  WiFi.begin(ssid, password);
+  
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n=========================");
+    Serial.println("WiFi连接成功！");
+    Serial.printf("IP地址: %s\n", WiFi.localIP().toString().c_str());
+    Serial.println("=========================");
+  } else {
+    Serial.println("\nWiFi连接失败，继续使用默认设置");
+  }
+}
+
+// ============== 高精度ADC设置 ==============
+void setupADC() {
+  Serial.println("=== 初始化分段校准ADC模块 ===");
+  
+  // 配置ADC1为最高精度
+  adc1_config_width(ADC_WIDTH_BIT_12);  // 12位分辨率
+  
+  // 配置各通道衰减
+  adc1_config_channel_atten(ADC1_CHANNEL_4, ADC_ATTEN_DB_11); // GPIO32, 0-3.3V
+  adc1_config_channel_atten(ADC1_CHANNEL_5, ADC_ATTEN_DB_11); // GPIO33, 0-3.3V  
+  adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_11); // GPIO34, 0-3.3V (高精度电压反馈)
+  adc1_config_channel_atten(ADC1_CHANNEL_7, ADC_ATTEN_DB_11); // GPIO35, 0-3.3V
+  
+  // 标记高压通道
+  adc_channels[0].is_high_voltage = false;
+  adc_channels[1].is_high_voltage = false;
+  adc_channels[2].is_high_voltage = true;   // 34号引脚为高压反馈通道
+  adc_channels[3].is_high_voltage = false;
+  
+  Serial.println("ADC通道配置:");
+  Serial.println("CH0: GPIO32 (ADC1_CH4) - 标准ADC");
+  Serial.println("CH1: GPIO33 (ADC1_CH5) - 标准ADC");
+  Serial.println("CH2: GPIO34 (ADC1_CH6) - 分段校准高精度电压反馈");
+  Serial.println("CH3: GPIO35 (ADC1_CH7) - 标准ADC");
+  Serial.printf("理论参考电压: %.2fV\n", ADC_VREF);
+  Serial.printf("实际参考电压: %.2fV\n", ADC_VREF_ACTUAL);
+  Serial.printf("系统偏差补偿: %.2fV\n", ESP32_VOLTAGE_OFFSET);
+  Serial.printf("校准数据点: %d个\n", CALIBRATION_POINTS);
+  Serial.println("==================");
+}
+
+// ============== 分段校准插值函数 ==============
+float interpolateCalibration(float measured_voltage) {
+  // 边界检查
+  if (measured_voltage <= calibration_table[0].measured_voltage) {
+    return calibration_table[0].actual_high_voltage;
+  }
+  if (measured_voltage >= calibration_table[CALIBRATION_POINTS-1].measured_voltage) {
+    return calibration_table[CALIBRATION_POINTS-1].actual_high_voltage;
+  }
+  
+  // 查找插值区间
+  for (int i = 0; i < CALIBRATION_POINTS - 1; i++) {
+    if (measured_voltage >= calibration_table[i].measured_voltage && 
+        measured_voltage <= calibration_table[i+1].measured_voltage) {
+      
+      // 线性插值
+      float x0 = calibration_table[i].measured_voltage;
+      float x1 = calibration_table[i+1].measured_voltage;
+      float y0 = calibration_table[i].actual_high_voltage;
+      float y1 = calibration_table[i+1].actual_high_voltage;
+      
+      // 插值公式: y = y0 + (y1-y0) * (x-x0) / (x1-x0)
+      float interpolated = y0 + (y1 - y0) * (measured_voltage - x0) / (x1 - x0);
+      
+      return interpolated;
+    }
+  }
+  
+  // 默认返回（不应该到达这里）
+  return measured_voltage / 0.01308;
+}
+
+// ============== 高精度单次采样函数 (修正版) ==============
+float readHighPrecisionVoltage(adc1_channel_t channel) {
+  // 稳定延时，确保电路稳定
+  delay(STABILIZATION_DELAY_MS);
+  
+  // 单次高精度采样
+  uint16_t raw_value = adc1_get_raw(channel);
+  
+  // 使用修正后的参考电压转换
+  float voltage = (raw_value / ADC_MAX) * ADC_VREF_ACTUAL;
+  
+  // 应用ESP32偏差补偿
+  voltage = voltage - ESP32_VOLTAGE_OFFSET;
+  
+  // 确保电压不为负值
+  if (voltage < 0) voltage = 0;
+  
+  return voltage;
+}
+
+// ============== 计算实际高压值 (分段校准版) ==============
+float calculateActualHighVoltage(float measured_voltage) {
+  // 使用分段校准查找表进行插值计算
+  float actual_voltage = interpolateCalibration(measured_voltage);
+  
+  // 可选：温度补偿
+  float temp = temperatureRead();  // ESP32内部温度传感器
+  float temp_compensation = 1.0 + (temp - REFERENCE_TEMP) * TEMP_COEFFICIENT;
+  actual_voltage *= temp_compensation;
+  
+  return actual_voltage;
+}
+
+// ============== ADC数据更新 (修正版) ==============
+void updateADC() {
+  if (millis() - last_adc_update < ADC_UPDATE_INTERVAL) return;
+  
+  // GPIO34高精度单次采样（应用分段校准）
+  float precise_voltage = readHighPrecisionVoltage(ADC1_CHANNEL_6);
+  adc_channels[2].raw_value = adc1_get_raw(ADC1_CHANNEL_6);
+  adc_channels[2].voltage = precise_voltage;
+  adc_channels[2].actual_high_voltage = calculateActualHighVoltage(precise_voltage);
+  
+  // 标准通道采样（也应用相同的偏差补偿）
+  adc_channels[0].raw_value = adc1_get_raw(ADC1_CHANNEL_4); // GPIO32
+  adc_channels[1].raw_value = adc1_get_raw(ADC1_CHANNEL_5); // GPIO33
+  adc_channels[3].raw_value = adc1_get_raw(ADC1_CHANNEL_7); // GPIO35
+  
+  // 转换标准通道数据（应用偏差补偿）
+  for (int i = 0; i < 4; i++) {
+    if (i != 2) {  // 跳过已处理的34号引脚
+      float raw_voltage = (adc_channels[i].raw_value / ADC_MAX) * ADC_VREF_ACTUAL;
+      adc_channels[i].voltage = raw_voltage - ESP32_VOLTAGE_OFFSET;
+      if (adc_channels[i].voltage < 0) adc_channels[i].voltage = 0;
+    }
+    adc_channels[i].percentage = (adc_channels[i].raw_value / ADC_MAX) * 100.0;
+  }
+  
+  last_adc_update = millis();
+}
+
+// ============== 打印校准表 ==============
+void printCalibrationTable() {
+  Serial.println("\n=== 分段校准查找表 ===");
+  Serial.println("分压电压(V) -> 实际高压(V)");
+  for (int i = 0; i < CALIBRATION_POINTS; i++) {
+    Serial.printf("%.2f -> %.1f\n", 
+                  calibration_table[i].measured_voltage,
+                  calibration_table[i].actual_high_voltage);
+  }
+  Serial.println("====================\n");
+}
+
+// ============== Web服务器设置 ==============
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/setPWM", HTTP_POST, handleSetPWM);
+  server.on("/getStatus", HTTP_GET, handleGetStatus);
+  server.on("/getADC", HTTP_GET, handleGetADC);
+  server.begin();
+  Serial.println("Web服务器已启动");
+}
+
+// ============== MCPWM相关函数 (保持不变) ==============
+void initializePWM() {
+  if (!PWM_ENABLED) {
+    pinMode(GPIO_PWM0A_OUT, OUTPUT);
+    pinMode(GPIO_PWM0B_OUT, OUTPUT);
+    digitalWrite(GPIO_PWM0A_OUT, LOW);
+    digitalWrite(GPIO_PWM0B_OUT, LOW);
+    mcpwm_initialized = false;
+    return;
+  }
+  
+  Serial.println("=== 初始化MCPWM模块 ===");
+  
+  mcpwm_stop(unit, timer);
+  
+  mcpwm_config_t pwm_config = {
+    .frequency = PWM_FREQ,                    
+    .cmpr_a = DUTY_CYCLE_PERCENT,            
+    .cmpr_b = 30.0,                          
+    .duty_mode = MCPWM_DUTY_MODE_0,          
+    .counter_mode = MCPWM_UP_COUNTER         
+  };
+  
+  mcpwm_gpio_init(MCPWM_UNIT_0, MCPWM0A, GPIO_PWM0A_OUT);
+  mcpwm_gpio_init(MCPWM_UNIT_0, MCPWM0B, GPIO_PWM0B_OUT);
+  mcpwm_init(unit, timer, &pwm_config);
+  mcpwm_deadtime_enable(unit, timer, deadtime_type, DEADTIME_TICKS, DEADTIME_TICKS);
+  mcpwm_start(unit, timer);
+  
+  last_freq = PWM_FREQ;
+  last_duty = DUTY_CYCLE_PERCENT;
+  last_deadtime = DEADTIME_TICKS;
+  mcpwm_initialized = true;
+  
+  Serial.printf("MCPWM初始化完成 - 频率:%dHz, 占空比:%.1f%%, 死区:%d\n", 
+                PWM_FREQ, DUTY_CYCLE_PERCENT, DEADTIME_TICKS);
+}
+
+void updatePWMFrequency(uint32_t freq) {
+  if (!mcpwm_initialized || !PWM_ENABLED) return;
+  if (freq != last_freq) {
+    mcpwm_set_frequency(unit, timer, freq);
+    last_freq = freq;
+  }
+}
+
+void updatePWMDuty(float duty) {
+  if (!mcpwm_initialized || !PWM_ENABLED) return;
+  if (abs(duty - last_duty) > 0.01) {
+    mcpwm_set_duty(unit, timer, MCPWM_GEN_A, duty);
+    last_duty = duty;
+  }
+}
+
+void updatePWMDeadtime(uint8_t deadtime) {
+  if (!mcpwm_initialized || !PWM_ENABLED) return;
+  if (deadtime != last_deadtime) {
+    mcpwm_deadtime_disable(unit, timer);
+    mcpwm_deadtime_enable(unit, timer, deadtime_type, deadtime, deadtime);
+    last_deadtime = deadtime;
+  }
+}
+
+void updatePWM() {
+  if (!PWM_ENABLED) {
+    if (mcpwm_initialized) {
+      mcpwm_stop(unit, timer);
+      pinMode(GPIO_PWM0A_OUT, OUTPUT);
+      pinMode(GPIO_PWM0B_OUT, OUTPUT);
+      digitalWrite(GPIO_PWM0A_OUT, LOW);
+      digitalWrite(GPIO_PWM0B_OUT, LOW);
+      mcpwm_initialized = false;
+    }
+    return;
+  }
+  
+  if (!mcpwm_initialized) {
+    initializePWM();
+    return;
+  }
+  
+  updatePWMFrequency(PWM_FREQ);
+  updatePWMDuty(DUTY_CYCLE_PERCENT);
+  updatePWMDeadtime(DEADTIME_TICKS);
+}
+
+// ============== Web界面处理函数 ==============
+void handleRoot() {
+  String html = R"(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <title>ESP32 分段校准电压反馈系统</title>
+    <meta name='viewport' content='width=device-width, initial-scale=1.0'>
+    <script src='https://cdn.jsdelivr.net/npm/chart.js'></script>
+    <style>
+        body { 
+            font-family: Arial, sans-serif; 
+            margin: 20px; 
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            color: #333;
+        }
+        .container { 
+            max-width: 1200px; 
+            margin: 0 auto; 
+            background: white; 
+            padding: 30px; 
+            border-radius: 15px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+        }
+        .control-group { 
+            margin: 20px 0; 
+            padding: 20px; 
+            border: 2px solid #e0e0e0; 
+            border-radius: 10px;
+            background: #f8f9fa;
+        }
+        .high-voltage-group {
+            background: #fff3cd;
+            border: 2px solid #ffeaa7;
+        }
+        .adc-channel {
+            background: white;
+            padding: 15px;
+            border-radius: 10px;
+            border: 2px solid #28a745;
+            text-align: center;
+        }
+        .high-voltage-channel {
+            border: 3px solid #ff6b6b;
+            background: #ffe0e0;
+        }
+        .high-voltage-value {
+            font-size: 28px;
+            font-weight: bold;
+            color: #ff6b6b;
+            margin: 10px 0;
+        }
+        .adc-value {
+            font-size: 24px;
+            font-weight: bold;
+            color: #28a745;
+            margin: 10px 0;
+        }
+        .title {
+            text-align: center;
+            color: #333;
+            margin-bottom: 30px;
+        }
+        .adc-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            margin: 20px 0;
+        }
+        .calibration-info {
+            background: #e3f2fd;
+            border: 2px solid #bbdefb;
+            margin: 20px 0;
+            padding: 15px;
+            border-radius: 10px;
+        }
+        .calibration-status {
+            display: inline-block;
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-weight: bold;
+            margin-left: 10px;
+        }
+        .status-good { background: #d4edda; color: #155724; }
+        .status-warning { background: #fff3cd; color: #856404; }
+        .status-error { background: #f8d7da; color: #721c24; }
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1 class='title'>⚡ ESP32 分段校准电压反馈控制系统</h1>
+        
+        <!-- 分段校准信息显示区 -->
+        <div class='control-group calibration-info'>
+            <h3>📊 分段校准状态</h3>
+            <div style='font-size: 16px;'>
+                校准方法: 16点线性插值 | 
+                电压范围: 72V-252V | 
+                校准状态: <span id='calibrationStatus' class='calibration-status status-good'>🟢 正常</span>
+            </div>
+            <div style='margin-top: 10px; font-size: 14px; color: #666;'>
+                特别优化: 70V-190V范围非线性补偿 | 系统偏差: +0.15V补偿
+            </div>
+        </div>
+        
+        <!-- 高精度电压反馈显示区 -->
+        <div class='control-group high-voltage-group'>
+            <h3>🔋 分段校准电压反馈 (GPIO34)</h3>
+            <div style='text-align: center;'>
+                <div class='high-voltage-value' id='highVoltageDisplay'>0.0V</div>
+                <div style='font-size: 16px; color: #666;'>
+                    分压后: <span id='dividedVoltageDisplay'>0.000V</span> | 
+                    ADC原始值: <span id='highVoltageRaw'>0</span> |
+                    校准精度: <span id='precisionDisplay'>±0.5%</span>
+                </div>
+                <div style='margin-top: 10px; font-size: 14px; color: #888;'>
+                    使用16点分段校准表 | 线性插值算法 | 单次采样模式
+                </div>
+            </div>
+        </div>
+        
+        <!-- ADC监测区 -->
+        <div class='control-group'>
+            <h3>📈 四路ADC监测</h3>
+            <div class='adc-grid'>
+                <div class='adc-channel'>
+                    <h4>CH0 (GPIO32)</h4>
+                    <div class='adc-value' id='adc0-voltage'>0.00V</div>
+                    <div style='font-size: 14px; color: #666;'>
+                        原始值: <span id='adc0-raw'>0</span><br>
+                        百分比: <span id='adc0-percent'>0.0%</span>
+                    </div>
+                </div>
+                <div class='adc-channel'>
+                    <h4>CH1 (GPIO33)</h4>
+                    <div class='adc-value' id='adc1-voltage'>0.00V</div>
+                    <div style='font-size: 14px; color: #666;'>
+                        原始值: <span id='adc1-raw'>0</span><br>
+                        百分比: <span id='adc1-percent'>0.0%</span>
+                    </div>
+                </div>
+                <div class='adc-channel high-voltage-channel'>
+                    <h4>CH2 (GPIO34) 🔋</h4>
+                    <div class='high-voltage-value' id='adc2-voltage'>0.00V</div>
+                    <div style='font-size: 14px; color: #666;'>
+                        高压: <span id='adc2-high'>0V</span><br>
+                        校准插值: <span id='adc2-interpolated'>✓</span>
+                    </div>
+                </div>
+                <div class='adc-channel'>
+                    <h4>CH3 (GPIO35)</h4>
+                    <div class='adc-value' id='adc3-voltage'>0.00V</div>
+                    <div style='font-size: 14px; color: #666;'>
+                        原始值: <span id='adc3-raw'>0</span><br>
+                        百分比: <span id='adc3-percent'>0.0%</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // 校准数据点（与C++代码保持一致）
+        const calibrationPoints = [
+            {divided: 0.94, high: 72.0},
+            {divided: 1.33, high: 102.0},
+            {divided: 1.70, high: 130.0},
+            {divided: 2.09, high: 160.0},
+            {divided: 2.35, high: 180.0},
+            {divided: 2.48, high: 190.0},
+            {divided: 2.62, high: 200.4},
+            {divided: 2.75, high: 210.5},
+            {divided: 2.89, high: 220.4},
+            {divided: 2.95, high: 225.0},
+            {divided: 3.02, high: 230.3},
+            {divided: 3.08, high: 235.3},
+            {divided: 3.15, high: 240.4},
+            {divided: 3.21, high: 245.0},
+            {divided: 3.28, high: 250.0},
+            {divided: 3.30, high: 252.0}
+        ];
+        
+        // 计算校准精度
+        function calculateCalibrationAccuracy(measured, calculated) {
+            // 查找最接近的校准点
+            let closestPoint = calibrationPoints[0];
+            let minDiff = Math.abs(measured - closestPoint.divided);
+            
+            for (let point of calibrationPoints) {
+                let diff = Math.abs(measured - point.divided);
+                if (diff < minDiff) {
+                    minDiff = diff;
+                    closestPoint = point;
+                }
+            }
+            
+            // 计算相对误差
+            let error = Math.abs(calculated - closestPoint.high) / closestPoint.high * 100;
+            return error;
+        }
+        
+        // 更新校准状态
+        function updateCalibrationStatus(channelData) {
+            let voltage = channelData.voltage;
+            let calculated = channelData.actual_high_voltage;
+            let accuracy = calculateCalibrationAccuracy(voltage, calculated);
+            
+            let statusElement = document.getElementById('calibrationStatus');
+            let precisionElement = document.getElementById('precisionDisplay');
+            
+            if (accuracy < 1.0) {
+                statusElement.textContent = '🟢 精确';
+                statusElement.className = 'calibration-status status-good';
+                precisionElement.textContent = '±' + accuracy.toFixed(2) + '%';
+            } else if (accuracy < 2.0) {
+                statusElement.textContent = '🟡 良好';
+                statusElement.className = 'calibration-status status-warning';
+                precisionElement.textContent = '±' + accuracy.toFixed(2) + '%';
+            } else {
+                statusElement.textContent = '🔴 偏差';
+                statusElement.className = 'calibration-status status-error';
+                precisionElement.textContent = '±' + accuracy.toFixed(2) + '%';
+            }
+        }
+        
+        // 更新ADC数据
+        function updateADC() {
+            fetch('/getADC')
+                .then(response => response.json())
+                .then(data => {
+                    // 更新高精度电压反馈显示
+                    document.getElementById('highVoltageDisplay').textContent = 
+                        data.channels[2].actual_high_voltage.toFixed(1) + 'V';
+                    document.getElementById('dividedVoltageDisplay').textContent = 
+                        data.channels[2].voltage.toFixed(3) + 'V';
+                    document.getElementById('highVoltageRaw').textContent = 
+                        data.channels[2].raw;
+                    
+                    // 更新校准状态
+                    updateCalibrationStatus(data.channels[2]);
+                    
+                    // 更新所有通道显示
+                    for (let i = 0; i < 4; i++) {
+                        document.getElementById(`adc${i}-voltage`).textContent = 
+                            data.channels[i].voltage.toFixed(2) + 'V';
+                        document.getElementById(`adc${i}-raw`).textContent = 
+                            data.channels[i].raw;
+                        
+                        if (i === 2) {
+                            document.getElementById('adc2-high').textContent = 
+                                data.channels[i].actual_high_voltage.toFixed(0) + 'V';
+                            document.getElementById('adc2-interpolated').textContent = '✓ 已校准';
+                        } else {
+                            document.getElementById(`adc${i}-percent`).textContent = 
+                                data.channels[i].percentage.toFixed(1) + '%';
+                        }
+                    }
+                })
+                .catch(err => console.log('获取ADC数据失败'));
+        }
+        
+        // 页面加载时初始化
+        window.onload = function() {
+            updateADC();
+            setInterval(updateADC, 200);  // ADC数据200ms更新一次
+            
+            console.log('分段校准电压反馈系统已启动');
+            console.log('校准数据点:', calibrationPoints.length);
+        };
+    </script>
+</body>
+</html>
+  )";
+  
+  server.send(200, "text/html", html);
+}
+
+// ============== ADC数据获取处理 ==============
+void handleGetADC() {
+  String json = "{\"channels\":[";
+  
+  for (int i = 0; i < 4; i++) {
+    json += "{";
+    json += "\"raw\":" + String(adc_channels[i].raw_value) + ",";
+    json += "\"voltage\":" + String(adc_channels[i].voltage, 3) + ",";
+    json += "\"percentage\":" + String(adc_channels[i].percentage, 2);
+    
+    // 为34号引脚添加实际高压值
+    if (adc_channels[i].is_high_voltage) {
+      json += ",\"actual_high_voltage\":" + String(adc_channels[i].actual_high_voltage, 2);
+      json += ",\"is_high_voltage\":true";
+    } else {
+      json += ",\"is_high_voltage\":false";
+    }
+    
+    json += "}";
+    if (i < 3) json += ",";
+  }
+  
+  json += "]}";
+  
+  server.send(200, "application/json", json);
+}
+
+// ============== PWM处理函数保持不变 ==============
+void handleSetPWM() {
+  String body = server.arg("plain");
+  
+  bool needUpdate = false;
+  
+  if (body.indexOf("frequency") != -1) {
+    int freqStart = body.indexOf("frequency") + 11;
+    int freqEnd = body.indexOf(",", freqStart);
+    if (freqEnd == -1) freqEnd = body.indexOf("}", freqStart);
+    uint32_t newFreq = body.substring(freqStart, freqEnd).toInt();
+    newFreq = constrain(newFreq, 1000, 500000);
+    if (newFreq != PWM_FREQ) {
+      PWM_FREQ = newFreq;
+      needUpdate = true;
+    }
+  }
+  
+  if (body.indexOf("duty") != -1) {
+    int dutyStart = body.indexOf("duty") + 6;
+    int dutyEnd = body.indexOf(",", dutyStart);
+    if (dutyEnd == -1) dutyEnd = body.indexOf("}", dutyStart);
+    float newDuty = body.substring(dutyStart, dutyEnd).toFloat();
+    newDuty = constrain(newDuty, 1.0, 99.0);
+    if (abs(newDuty - DUTY_CYCLE_PERCENT) > 0.01) {
+      DUTY_CYCLE_PERCENT = newDuty;
+      needUpdate = true;
+    }
+  }
+  
+  if (body.indexOf("deadtime") != -1) {
+    int deadStart = body.indexOf("deadtime") + 10;
+    int deadEnd = body.indexOf(",", deadStart);
+    if (deadEnd == -1) deadEnd = body.indexOf("}", deadStart);
+    uint8_t newDeadtime = (uint8_t)body.substring(deadStart, deadEnd).toInt();
+    newDeadtime = constrain(newDeadtime, 1, 255);
+    if (newDeadtime != DEADTIME_TICKS) {
+      DEADTIME_TICKS = newDeadtime;
+      needUpdate = true;
+    }
+  }
+  
+  if (body.indexOf("enabled") != -1) {
+    bool newEnabled = body.indexOf("true") != -1;
+    if (newEnabled != PWM_ENABLED) {
+      PWM_ENABLED = newEnabled;
+      needUpdate = true;
+    }
+  }
+  
+  if (needUpdate) {
+    updatePWM();
+  }
+  
+  server.send(200, "application/json", "{\"success\":true}");
+}
+
+void handleGetStatus() {
+  String json = "{";
+  json += "\"frequency\":" + String(PWM_FREQ) + ",";
+  json += "\"duty\":" + String(DUTY_CYCLE_PERCENT) + ",";
+  json += "\"deadtime\":" + String(DEADTIME_TICKS) + ",";
+  json += "\"enabled\":" + String(PWM_ENABLED ? "true" : "false");
+  json += "}";
+  
+  server.send(200, "application/json", json);
+}
